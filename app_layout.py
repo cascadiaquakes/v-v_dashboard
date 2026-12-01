@@ -1,6 +1,8 @@
 import dash_bootstrap_components as dbc
 from dash import dcc, html
 
+from callbacks.metrics import metrics_modal
+
 
 def plot_loading(children):
     """Observe server responses as well as the client-rendered graph figures."""
@@ -168,8 +170,21 @@ def get_main_page():
                                                             ),
                                                         ],
                                                     ),
-                                                    dbc.Button('Show graphs', id="show-graphs",
-                                                               color="primary", style={'margin': '10px'}),
+                                                    html.Div([
+                                                        dbc.Button("Show graphs", id="show-graphs", color="primary"),
+                                                        dcc.Store(id="metrics-publication"),
+                                                        html.Span(
+                                                            html.Button("View comparison metrics", id="open-metrics",
+                                                                        className="btn btn-outline-primary",
+                                                                        disabled=True, type="button",
+                                                                        **{"aria-describedby": "metrics-button-hint"}),
+                                                            id="metrics-button-container", hidden=True, tabIndex=0,
+                                                            role="group", **{"aria-label": "View comparison metrics",
+                                                                             "aria-describedby": "metrics-button-hint"}),
+                                                        dbc.Tooltip(id="metrics-button-hint",
+                                                                    target="metrics-button-container",
+                                                                    trigger="hover focus", placement="bottom"),
+                                                    ], className="d-flex align-items-center gap-2 mt-3"),
                                                 ]
                                             ),
                                             html.Hr(),
@@ -538,6 +553,7 @@ def get_main_page():
                     ),
                 ],
             ),
+            metrics_modal(),
             # store user's dataset
             dcc.Store(id='benchmark-params'),
             dcc.Store(id="benchmarks-list-store"),
