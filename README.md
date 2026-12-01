@@ -25,6 +25,14 @@ The platform is described in Bachelot et al. (2026), [*CRESCENT Earthquake Dynam
 
 ## Offline TTPV metrics
 
+On benchmark pages with a published metrics CSV, check at least two datasets
+and choose **View comparison metrics** beside **Show graphs**. The heatmap
+and table show published pairs whose two datasets are both checked.
+The TTPV paper view groups scores by receiver
+type, variable, position, and pair. Choose **Table** for sortable, filterable
+values and calculation settings. The viewer reads `public_ds/<benchmark>/metrics.csv`
+when the popup opens and checks for a newer S3 revision on each subsequent open.
+
 Place submission ZIPs in `resources/TTPV1_results` or `resources/TTPV2_results`.
 Run the exporter from the repository root with NumPy, pandas, SciPy, ObsPy and
 psutil installed in the local Python environment.
@@ -48,6 +56,36 @@ envelopes across runs, pass e.g. `--envelope-cache-gib 4` on both the initial
 and later runs. This limits stored array payload to 4 GiB. SQLite metadata,
 free pages, and temporary journal space also use disk. Each profiled run
 writes a separate report.
+
+### Local export from S3
+
+With boto3 and PyArrow installed, the exporter can read the published receiver
+Parquets using your local AWS credentials. Use `AWS_PROFILE` if you have a
+named profile. The credentials need permission to list the benchmark prefix
+and read its receiver objects.
+
+```powershell
+python tools/export_misfit_metrics.py --s3 --benchmark ttpv1 --eg-start 0.01 --workers 2 --profile
+python tools/export_misfit_metrics.py --s3 --benchmark ttpv2 --eg-start 0.01 --workers 2 --profile
+```
+
+`--s3` discovers runs under `s3://benchmark-vv-data/public_ds/<benchmark>/`.
+For another bucket, use `--s3 BUCKET`. The example uses 0.01–240 s for EG
+and 30–240 s for NRMSE. Each command writes `resources/<BENCHMARK>_results/metrics.csv`
+and its local cache files. Use `--output PATH` to choose a separate local CSV.
+The first S3 run computes scores for the Parquet revisions even if ZIP scores
+exist. Later runs list objects again and fetch receiver data only for missing
+or changed comparisons. Publishing the resulting CSV remains a manual step.
+
+Use a local output directory under your control. The source manifest contains
+input locations and the SQLite files hold intermediate results. Only the
+generated CSV is intended for publication. Receiver files have a 128 MiB
+limit, including the uncompressed ZIP member size, declared Parquet row-group
+sizes and numeric sample array size. Spreadsheet-formula prefixes and control
+characters are rejected in dataset names so the CSV preserves the exact labels.
+ZIP cache keys include the SHA-256 digest of the archive. The first run after
+this change recomputes existing ZIP scores. Replacing one archive invalidates
+the comparisons involving that archive.
 
 ## Architecture
 

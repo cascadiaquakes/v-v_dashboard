@@ -10,11 +10,14 @@ import platform
 import re
 import sqlite3
 import sys
+import unicodedata
 import warnings
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from itertools import combinations
 from multiprocessing import get_context
@@ -40,6 +43,8 @@ WINDOWS = {"eg": (0.0, 240.0), "nrmse": (30.0, 240.0)}
 METRICS = tuple(WINDOWS)
 ENDPOINT_ATOL = 1e-8  # seconds; tolerate printed timestamps at the nominal endpoint
 CACHE_VERSION = 1
+# Largest receiver CSV in the bundled TTPV submissions is about 27 MB.
+MAX_RECEIVER_BYTES = 128 * 1024**2
 FIELDS = (
     "benchmark_id", "receiver_type", "receiver_id", "x_km", "y_km", "w_km",
     "variable", "dataset_a", "dataset_b", "metric", "value", "status", "display_excluded",
@@ -56,28 +61,144 @@ def timed(timings, stage):
         timings[stage] += perf_counter() - start
 
 
+@dataclass(frozen=True)
+class S3Receiver:
+    bucket: str
+    key: str
+    etag: str
+
+
+@lru_cache(maxsize=1)
+def s3_client():
+    # Spawned workers establish their own connection using local AWS credentials.
+    import boto3
+
+    return boto3.client("s3")
+
+
+def check_identifier(name):
+    # Preserve the label verbatim for the viewer, or reject it before logging/export.
+    normalized = unicodedata.normalize("NFKC", name).lstrip()
+    if not normalized or not name.isprintable() or normalized.startswith(("=", "+", "-", "@")):
+        raise ValueError("Dataset and receiver names must be printable and safe to open in a spreadsheet.")
+
+
+def check_receiver_size(size, context):
+    if size < 0 or size > MAX_RECEIVER_BYTES:
+        raise ValueError(f"{context}: receiver exceeds the {MAX_RECEIVER_BYTES // 1024**2} MiB limit.")
+
+
+def read_limited(stream, context):
+    raw = stream.read(MAX_RECEIVER_BYTES + 1)
+    check_receiver_size(len(raw), context)
+    return raw
+
+
+def aws_error_name(exc):
+    # Credential-provider errors can include external process output. Do not persist that text.
+    from botocore.exceptions import ClientError
+
+    return exc.response["Error"]["Code"] if isinstance(exc, ClientError) else type(exc).__name__
+
+
+def s3_inputs(bucket, benchmark):
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    prefix = f"public_ds/{benchmark}/"
+    indexed = defaultdict(dict)
+    try:
+        pages = s3_client().get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
+        for page in pages:
+            for obj in page.get("Contents", []):
+                key = obj["Key"]
+                parts = key[len(prefix):].split("/")
+                if len(parts) != 2:
+                    continue
+                label, filename = parts
+                if not label or not filename.startswith(tuple(VARIABLES)) or not filename.endswith(".parquet"):
+                    continue
+                check_identifier(label)
+                check_identifier(filename)
+                source = S3Receiver(bucket, key, obj["ETag"])
+                indexed[label][filename[:-8]] = (source, ("s3", bucket, key, source.etag, obj["Size"]))
+    except (BotoCoreError, ClientError) as exc:
+        raise OSError(f"Could not list s3://{bucket}/{prefix}: {aws_error_name(exc)}") from None
+    return dict(indexed)
+
+
 def read_receiver(source, variables, timings):
+    if isinstance(source, S3Receiver):
+        from botocore.exceptions import BotoCoreError, ClientError
+
+        context = f"s3://{source.bucket}/{source.key}"
+        with timed(timings, "read_input"):
+            try:
+                response = s3_client().get_object(Bucket=source.bucket, Key=source.key, IfMatch=source.etag)
+                with closing(response["Body"]) as body:
+                    check_receiver_size(response["ContentLength"], context)
+                    raw = read_limited(body, context)
+                    if len(raw) != response["ContentLength"]:
+                        raise OSError(f"Incomplete receiver download: {context}")
+            except (BotoCoreError, ClientError) as exc:
+                raise OSError(f"Could not read listed revision of {context}: {aws_error_name(exc)}") from None
+        with timed(timings, "parse_parquet"):
+            frame = parse_parquet(raw, context, variables)
+            time, frame = validate_receiver(frame, context, variables)
+        return time, frame, len(raw)
+
     path, member = source
     context = path if member is None else f"{path}!{member}"
     with timed(timings, "read_input"):
         if member is None:
-            raw = path.read_bytes()
+            with path.open("rb") as stream:
+                raw = read_limited(stream, context)
         else:
-            with ZipFile(path) as archive:
-                raw = archive.read(member)
+            with ZipFile(path) as archive, archive.open(member) as stream:
+                check_receiver_size(archive.getinfo(member).file_size, context)
+                raw = read_limited(stream, context)
     with timed(timings, "parse_csv"):
         time, frame = parse_receiver(raw, context, variables)
     return time, frame, len(raw)
+
+
+def parse_parquet(raw, context, variables):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    if int(pa.__version__.split(".", 1)[0]) < 24:
+        raise ValueError("Reading S3 receiver files requires PyArrow 24 or newer.")
+    with pq.ParquetFile(pa.BufferReader(raw), thrift_string_size_limit=2**20,
+                        thrift_container_size_limit=100_000, arrow_extensions_enabled=False) as parquet:
+        meta = parquet.metadata
+        check_receiver_size(meta.num_rows * (len(variables) + 1) * 8, context)
+        check_receiver_size(sum(meta.row_group(i).total_byte_size for i in range(meta.num_row_groups)), context)
+        # Read only the required flat columns. Ignore file-supplied pandas index/type metadata.
+        wanted = {"t", *variables}
+        fields = [field for field in parquet.schema_arrow if field.name.strip() in wanted]
+        if len(fields) != len(wanted) or {f.name.strip() for f in fields} != wanted:
+            raise ValueError(f"{context}: missing or duplicate receiver columns.")
+        if any(not (pa.types.is_integer(f.type) or pa.types.is_floating(f.type) or pa.types.is_null(f.type)
+                    or pa.types.is_string(f.type) or pa.types.is_large_string(f.type)) for f in fields):
+            raise ValueError(f"{context}: unsupported receiver column type.")
+        return parquet.read(columns=[f.name for f in fields]).to_pandas(ignore_metadata=True)
 
 
 def parse_receiver(raw, context, variables):
     with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig") as source:
         header = next((line for line in source if line.strip() and not line.lstrip().startswith("#")), "")
     separator = "," if "," in header else r"\s+"
+    wanted = {"t", *variables}
+    max_rows = MAX_RECEIVER_BYTES // (8 * len(wanted))
     try:
-        frame = pd.read_csv(io.BytesIO(raw), comment="#", sep=separator, encoding="utf-8-sig")
+        frame = pd.read_csv(io.BytesIO(raw), comment="#", sep=separator, encoding="utf-8-sig",
+                            usecols=lambda name: name.strip() in wanted, nrows=max_rows + 1)
     except ValueError as exc:
         raise ValueError(f"{context}: {exc}") from exc
+    check_receiver_size(len(frame) * len(wanted) * 8, context)
+    return validate_receiver(frame, context, variables)
+
+
+def validate_receiver(frame, context, variables):
     frame.columns = frame.columns.str.strip()
     missing = {"t", *variables} - set(frame.columns)
     if missing:
@@ -121,6 +242,12 @@ def nrmse(a, b):
     return 0.0 if np.array_equal(a, b) else math.nan
 
 
+def metric_window(args, metric):
+    if metric == "eg" and args.eg_start is not None:
+        return args.eg_start, WINDOWS[metric][1]
+    return args.time_range or WINDOWS[metric]
+
+
 def receiver_coordinates(kind, receiver):
     if kind == "faultst":
         match = re.fullmatch(r"faultst(\d+)dp(\d+)", receiver)
@@ -156,7 +283,7 @@ def prepare_envelope(values, args, db):
 
     if db is not None:
         # Hash the actual aligned inputs. Equivalent traces can share an envelope across submissions.
-        settings = [CACHE_VERSION, args.library_versions, args.time_range or WINDOWS["eg"],
+        settings = [CACHE_VERSION, args.library_versions, metric_window(args, "eg"),
                     args.dt, args.fmin, args.fmax, 6, 100]
         digest = hashlib.sha256(json.dumps(settings).encode())
         digest.update(values.astype("<f8", copy=False).tobytes())
@@ -194,7 +321,7 @@ def score_receiver(task, envelope_cache):
     grids = {}
     eligible = {}
     for metric in {metric for _, _, metric in pending}:
-        start, end = args.time_range or WINDOWS[metric]
+        start, end = metric_window(args, metric)
         grid = start + np.arange(math.floor((end - start) / args.dt + 1e-10) + 1) * args.dt
         grids[metric] = grid
         eligible[metric] = {
@@ -277,20 +404,23 @@ def index_input(path):
     def add(name, source, revision):
         stem, suffix = name.stem, name.suffix
         if suffix.lower() == ".csv" and stem.startswith(tuple(VARIABLES)):
+            check_identifier(stem)
             if stem in files:
                 raise ValueError(f"{path}: duplicate receiver filename {name}")
             files[stem] = (source, revision)
 
     if path.is_dir():
         for entry in path.iterdir():
-            if entry.is_file():
+            if not entry.is_symlink() and entry.is_file():
                 add(entry, (entry, None), None)
     else:
-        with ZipFile(path) as archive:
+        with path.open("rb") as stream, ZipFile(stream) as archive:
+            stream.seek(0)
+            fingerprint = hashlib.file_digest(stream, "sha256").hexdigest()
             for member in archive.infolist():
                 name = PurePosixPath(member.filename)
                 if not member.is_dir() and "__MACOSX" not in name.parts:
-                    add(name, (path, member.filename), (member.CRC, member.file_size))
+                    add(name, (path, member.filename), (fingerprint, member.CRC, member.file_size))
     if not files:
         raise ValueError(f"No supported receiver CSV files found in {path}")
     return files
@@ -299,6 +429,8 @@ def index_input(path):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--benchmark", required=True, choices=("ttpv1", "ttpv2"))
+    parser.add_argument("--s3", nargs="?", const="benchmark-vv-data", metavar="BUCKET",
+                        help="Read published receiver Parquets from S3. Defaults to the benchmark-vv-data bucket.")
     parser.add_argument("--dataset", action="append", nargs="+", default=[], metavar="INPUT",
                         help="PATH or LABEL PATH. Use a directory or ZIP. Default: all ZIPs in resources/<BENCHMARK>_results.")
     parser.add_argument("--source", action="append", nargs=2, default=[], metavar=("LABEL", "PATH"),
@@ -309,6 +441,7 @@ def parse_args():
     parser.add_argument("--metric", action="append", choices=METRICS, help="Metric to export. Default: EG and NRMSE.")
     parser.add_argument("--dt", type=float, default=0.01)
     parser.add_argument("--time-range", type=float, nargs=2, metavar=("START", "END"))
+    parser.add_argument("--eg-start", type=float, help="Override only the EG window start, e.g. 0.01 s for MAFE.")
     parser.add_argument("--lowpass", type=float, default=5.0, help="Cutoff in Hz. Use 0 to disable.")
     parser.add_argument("--filter-order", type=int, default=1)
     parser.add_argument("--fmin", type=float, default=0.01)
@@ -318,6 +451,10 @@ def parse_args():
                         help="Maximum stored EG envelope payload in GiB. Default: in-memory reuse only.")
     parser.add_argument("--profile", action="store_true", help="Write a unique JSON performance report (uses psutil).")
     args = parser.parse_args()
+    if args.s3 and (args.dataset or args.source):
+        parser.error("--s3 discovers simulation folders automatically. Use --dataset and --source for local inputs.")
+    if args.eg_start is not None and (args.time_range or not 0 <= args.eg_start < WINDOWS["eg"][1]):
+        parser.error("--eg-start must be in [0, 240) and used without --time-range.")
     if not math.isfinite(args.envelope_cache_gib) or args.envelope_cache_gib < 0:
         parser.error("Use a finite nonnegative envelope cache size.")
     args.envelope_budget = int(args.envelope_cache_gib * 2**30)
@@ -327,8 +464,10 @@ def parse_args():
     except PackageNotFoundError:
         args.library_versions.append(None)
     datasets = {}
-    if not args.dataset:
-        folder = Path(__file__).resolve().parents[1] / "resources" / f"{args.benchmark.upper()}_results"
+    folder = Path(__file__).resolve().parents[1] / "resources" / f"{args.benchmark.upper()}_results"
+    if args.s3:
+        args.output = args.output or folder / "metrics.csv"
+    elif not args.dataset:
         args.dataset = [[str(path)] for path in sorted(folder.glob("*.zip"))]
         if not args.dataset:
             parser.error(f"No submission ZIPs in {folder}. Supply --dataset or add ZIPs there.")
@@ -341,6 +480,10 @@ def parse_args():
         label = item[0] if len(item) == 2 else path.stem if path.suffix.lower() == ".zip" else path.resolve().name
         if not label.strip() or label in datasets:
             parser.error("Dataset labels must be unique and nonempty.")
+        try:
+            check_identifier(label)
+        except ValueError as exc:
+            parser.error(str(exc))
         datasets[label] = path.resolve()
     args.dataset = datasets
     if len(dict(args.source)) != len(args.source):
@@ -353,7 +496,7 @@ def parse_args():
     if args.time_range and (not all(map(math.isfinite, args.time_range))
                             or args.time_range[0] >= args.time_range[1]):
         parser.error("The time range must have finite, increasing endpoints.")
-    if any(args.dt > end - start for start, end in [args.time_range or WINDOWS[m] for m in args.metric or METRICS]):
+    if any(args.dt > end - start for start, end in [metric_window(args, m) for m in args.metric or METRICS]):
         parser.error("Sampling interval exceeds the metric window.")
     args.lowpass = args.lowpass or None
     args.data = tuple(dict.fromkeys(args.data or VARIABLES))
@@ -361,7 +504,7 @@ def parse_args():
     return args
 
 
-def plan_export(args, manifest):
+def plan_export(args, manifest, discovered=None):
     # Preserve published coverage when a run requests extra receivers or metrics.
     history = defaultdict(set)
     previous = set()
@@ -388,6 +531,17 @@ def plan_export(args, manifest):
                 previous.update(labels)
                 if row["metric"] in WINDOWS:
                     history[row["receiver_id"]].add((*labels, row["metric"]))
+    for label in previous:
+        check_identifier(label)
+    if discovered is not None:
+        missing = previous - discovered.keys()
+        if missing:
+            raise ValueError(f"Previously recorded simulations missing from S3: {', '.join(sorted(missing))}. "
+                             "Use a separate --output to export only the currently available simulations.")
+        if len(discovered) < 2:
+            raise ValueError(f"Need at least two simulations with receiver Parquets under "
+                             f"s3://{args.s3}/public_ds/{args.benchmark}/")
+        return {label: f"s3://{args.s3}/public_ds/{args.benchmark}/{label}/" for label in discovered}, history
     if set(dict(args.source)) - previous:
         raise ValueError("--source must refer to a previously recorded dataset label.")
     recorded.update(dict(args.source))
@@ -401,8 +555,7 @@ def plan_export(args, manifest):
     return sources, history
 
 
-def comparison_tasks(args, sources, history, db):
-    indexed = {label: index_input(path) for label, path in sources.items()}
+def comparison_tasks(args, indexed, history, db):
     receivers = sorted(set.union(*(set(files) for files in indexed.values())))
     available = set()
     output_keys = []
@@ -426,10 +579,15 @@ def comparison_tasks(args, sources, history, db):
                 continue
             for label in (a, b):
                 if label not in revisions:
-                    (path, _), revision = entries[label]
-                    revisions[label] = revision or hashlib.sha256(path.read_bytes()).hexdigest()
+                    source, revision = entries[label]
+                    if revision is None:
+                        path = source[0]
+                        check_receiver_size(path.stat().st_size, path)
+                        with path.open("rb") as stream:
+                            revision = hashlib.file_digest(stream, "sha256").hexdigest()
+                    revisions[label] = revision
             key = json.dumps([CACHE_VERSION, args.benchmark, receiver, a, revisions[a], b, revisions[b],
-                              metric, args.time_range or WINDOWS[metric], args.dt, args.lowpass, args.filter_order,
+                              metric, metric_window(args, metric), args.dt, args.lowpass, args.filter_order,
                               (args.fmin, args.fmax) if metric == "eg" else None,
                               args.library_versions if metric == "eg" else args.library_versions[:3]])
             output_keys.append(key)
@@ -533,15 +691,18 @@ def run_export(args, report, timings):
                 cache.execute("CREATE TABLE IF NOT EXISTS envelopes (key TEXT PRIMARY KEY, accessed INTEGER, data BLOB)")
                 trim_envelopes(cache, args.envelope_budget)
         with timed(timings, "discover"):
-            sources, history = plan_export(args, manifest)
-            if len(set(sources.values())) != len(sources):
-                raise ValueError("Each dataset must use a different input path.")
-            for path in sources.values():
-                if not (path.is_dir() or path.is_file() and path.suffix.lower() == ".zip"):
-                    raise ValueError(f"Expected a directory or ZIP at {path}. Use --source to relocate it.")
-                if args.output == path or (args.output.parent == path and args.output.stem.startswith(tuple(VARIABLES))):
-                    raise ValueError("Output path collides with a submission input.")
-            tasks, keys, pair_count, receiver_count = comparison_tasks(args, sources, history, db)
+            indexed = s3_inputs(args.s3, args.benchmark) if args.s3 else None
+            sources, history = plan_export(args, manifest, indexed)
+            if indexed is None:
+                if len(set(sources.values())) != len(sources):
+                    raise ValueError("Each dataset must use a different input path.")
+                for path in sources.values():
+                    if not (path.is_dir() or path.is_file() and path.suffix.lower() == ".zip"):
+                        raise ValueError(f"Expected a directory or ZIP at {path}. Use --source to relocate it.")
+                    if args.output == path or (args.output.parent == path and args.output.stem.startswith(tuple(VARIABLES))):
+                        raise ValueError("Output path collides with a submission input.")
+                indexed = {label: index_input(path) for label, path in sources.items()}
+            tasks, keys, pair_count, receiver_count = comparison_tasks(args, indexed, history, db)
         hits = len(keys) - sum(len(task[-1]) for task in tasks)
         print(f"{hits}/{len(keys)} receiver/pair/metric results cached. {len(tasks)} receiver tasks.", flush=True)
         if report is not None:
@@ -590,7 +751,8 @@ def main():
         "benchmark_id": args.benchmark, "python": platform.python_version(), "platform": platform.platform(),
         "envelope_budget_bytes": args.envelope_budget,
         "workers": args.workers, "metrics": args.metric, "dt_s": args.dt,
-        "time_range_s": args.time_range, "lowpass_hz": args.lowpass, "filter_order": args.filter_order,
+        "time_range_s": args.time_range, "eg_window_s": metric_window(args, "eg"), "s3_bucket": args.s3,
+        "lowpass_hz": args.lowpass, "filter_order": args.filter_order,
         "fmin_hz": args.fmin, "fmax_hz": args.fmax, "tasks": [], "status": "failed",
     }
     status = 1
