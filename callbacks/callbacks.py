@@ -6,6 +6,7 @@ import plotly.graph_objects as go
 from dash import ctx, html, no_update
 
 from callbacks.line_callbacks import register_line_callbacks
+from callbacks.metrics import register_metrics_callbacks
 from callbacks.plots import (
     cross_section_plots,
     main_surface_plot_dynamic_v2,
@@ -45,6 +46,7 @@ def _axis_meta_from_file_params(file_params: dict) -> dict:
 
 
 def get_callbacks(app):
+    register_metrics_callbacks(app)
     app.clientside_callback(
         """
         function(relayoutData, surfacePlotType) {
