@@ -1,0 +1,70 @@
+#open-metrics:disabled {
+    pointer-events: none;
+}
+
+.metrics-pairs,
+.metrics-scale {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .3rem 1.25rem;
+    margin-bottom: .6rem;
+    font-size: .875rem;
+}
+
+.metrics-scale {
+    gap: .5rem;
+}
+
+.metrics-gradient {
+    width: 6rem;
+    height: .7rem;
+    border: 1px solid #adb5bd;
+}
+
+.metrics-scroll {
+    overflow: auto;
+    max-height: 58vh;
+}
+
+.metrics-matrix {
+    border-collapse: separate;
+    border-spacing: 0;
+    width: max-content;
+    min-width: 100%;
+    font-size: .85rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.metrics-matrix th,
+.metrics-matrix td {
+    padding: .32rem .45rem;
+    border-right: 1px solid #c5cdd1;
+    border-bottom: 1px solid #c5cdd1;
+    text-align: center;
+    white-space: nowrap;
+    color: #17232b;
+}
+
+.metrics-matrix thead {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: #f1f5f7;
+}
+
+.metrics-matrix th[scope="row"] {
+    position: sticky;
+    left: 0;
+    background: white;
+    text-align: left;
+}
+
+.metrics-group th {
+    background: #e5edf0;
+    text-align: left;
+}
+
+.metrics-empty {
+    background: #f1f1f1;
+}
