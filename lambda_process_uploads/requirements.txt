@@ -1,5 +1,5 @@
-pandas>=1.5.3
-pyarrow~=17.0.0
+pandas>=2.3,<3
+pyarrow>=26.0.1,<27
 scipy
 numpy
 datetime
